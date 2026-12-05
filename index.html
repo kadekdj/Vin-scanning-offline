@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1565c0">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<title>VIN Count</title>
+<style>
+ :root{--bg:#f4f6f8;--card:#fff;--ink:#1b1f23;--mut:#5f6b76;--pri:#1565c0;--sec:#e3e8ee}
+ @media (prefers-color-scheme:dark){:root{--bg:#12161a;--card:#1d2328;--ink:#e8edf1;--mut:#9aa7b2;--sec:#2b343b}}
+ *{box-sizing:border-box}
+ body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+ main{max-width:520px;margin:auto;padding:12px}
+ h1{font-size:20px;margin:6px 0 2px}
+ .card{background:var(--card);border-radius:12px;padding:12px;margin:10px 0;box-shadow:0 1px 3px #0003}
+ .mut{color:var(--mut);font-size:13px;margin:4px 0}
+ button{font-size:17px;padding:12px;border:0;border-radius:8px;background:var(--pri);color:#fff;width:100%;margin:4px 0}
+ button.sec{background:var(--sec);color:var(--ink)}
+ #vin{width:100%;font-size:22px;padding:10px;text-align:center;border:2px solid var(--sec);border-radius:8px;background:var(--bg);color:var(--ink)}
+ #status{margin:12px 0;padding:22px 8px;text-align:center;font-size:20px;font-weight:bold;background:#ddd;color:#111;border-radius:8px;min-height:64px;white-space:pre-line}
+ #counts{text-align:center;font-size:15px;margin-bottom:8px}
+ video{width:100%;height:220px;object-fit:cover;border-radius:8px;display:none;background:#000;margin:auto}
+ #sizeBox{display:none;font-size:14px;margin:6px 0}
+ #sizeBox label{display:block;margin:4px 0}
+ input[type=range]{width:100%}
+ #recent{font-family:monospace;font-size:13px;padding-left:0;list-style:none;margin:8px 0 0}
+ [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+ <h1>VIN Count</h1>
+ <div id="listInfo" class="mut">No list loaded</div>
+
+ <section id="secSetup" class="card">
+  <button id="loadBtn">Load list (Excel or CSV)</button>
+  <input type="file" id="fileIn" accept=".xlsx,.csv,.txt" hidden>
+  <div class="mut">The first row needs a column named VIN. The list stays on this phone and is never uploaded.</div>
+ </section>
+
+ <section id="secScan" class="card" hidden>
+  <input id="vin" placeholder="Scan VIN or type last 6 digits" autocomplete="off" autocapitalize="characters" spellcheck="false">
+  <div id="status">Ready to scan</div>
+  <div id="counts"></div>
+  <button id="camBtn">Start camera</button>
+  <video id="video" playsinline muted></video>
+  <div id="sizeBox">
+   <label>Width: <span id="vwl"></span><input type="range" id="vw" min="40" max="100" step="5" value="100"></label>
+   <label>Height: <span id="vhl"></span><input type="range" id="vh" min="80" max="500" step="10" value="220"></label>
+  </div>
+  <input type="range" id="zoom" style="display:none">
+  <button id="torchBtn" class="sec" style="display:none">Light on/off</button>
+  <div id="res" class="mut" style="text-align:center"></div>
+  <ul id="recent"></ul>
+ </section>
+
+ <section id="secTools" class="card" hidden>
+  <button id="exportBtn">Export results (Excel)</button>
+  <button id="shareBtn" class="sec" hidden>Share results</button>
+  <button id="newBtn" class="sec">Load a different list</button>
+ </section>
+
+ <section class="card">
+  <b>Merge result files</b>
+  <div class="mut">Pick the exported result files from both phones. You get one Excel file with all cars; a car counts as counted if it is counted in any file.</div>
+  <button id="mergeBtn" class="sec">Choose files and merge</button>
+  <input type="file" id="mergeIn" accept=".xlsx" multiple hidden>
+  <div id="mergeMsg" class="mut"></div>
+ </section>
+</main>
+
+<script src="jszip.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const VIN_HEADER = /^(vin|vin ?(no|nr|number)|chassis( ?(no|nr|number))?|understellsnummer|understellsnr)$/i;
+
+/* ---------------- helpers ---------------- */
+const clean = v => String(v == null ? "" : v).trim().toUpperCase().replace(/\s+/g, "");
+const validVin = v => v.length === 17 && !/[IOQ]/.test(v);
+function stamp(d = new Date()) {
+  const p = n => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+         p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+
+/* ---------------- storage (IndexedDB) ---------------- */
+const DB = {
+  db: null,
+  open() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open("vincount", 1);
+      r.onupgradeneeded = () => {
+        r.result.createObjectStore("meta");
+        r.result.createObjectStore("scans", { autoIncrement: true });
+      };
+      r.onsuccess = () => { this.db = r.result; res(); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  run(stores, mode, fn) {
+    return new Promise((res, rej) => {
+      const t = this.db.transaction(stores, mode);
+      let out;
+      fn(t, v => { out = v; });
+      t.oncomplete = () => res(out && out.result !== undefined ? out.result : undefined);
+      t.onerror = () => rej(t.error);
+    });
+  },
+  get(k) { return this.run("meta", "readonly", (t, o) => o(t.objectStore("meta").get(k))); },
+  set(k, v) { return this.run("meta", "readwrite", t => t.objectStore("meta").put(v, k)); },
+  addScans(list) {
+    return this.run("scans", "readwrite", t => { const s = t.objectStore("scans"); list.forEach(x => s.add(x)); });
+  },
+  allScans() { return this.run("scans", "readonly", (t, o) => o(t.objectStore("scans").getAll())); },
+  clear() {
+    return this.run(["meta", "scans"], "readwrite", t => {
+      t.objectStore("meta").clear(); t.objectStore("scans").clear();
+    });
+  }
+};
+
+/* ---------------- Excel / CSV reading ---------------- */
+const parseXml = s => new DOMParser().parseFromString(s, "application/xml");
+function colIndex(ref) {
+  const m = /^([A-Z]+)/i.exec(ref || ""); if (!m) return -1;
+  let n = 0; for (const ch of m[1].toUpperCase()) n = n * 26 + ch.charCodeAt(0) - 64;
+  return n - 1;
+}
+
+async function readXlsx(buf, pickName) {
+  const zip = await JSZip.loadAsync(buf);
+  const txt = async p => { const f = zip.file(p); return f ? await f.async("string") : null; };
+  const wb = parseXml(await txt("xl/workbook.xml"));
+  const sheets = [...wb.getElementsByTagName("sheet")];
+  const sh = pickName ? sheets.find(s => s.getAttribute("name") === pickName) : sheets[0];
+  if (!sh) return null;
+  const RNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const rid = sh.getAttributeNS(RNS, "id") || sh.getAttribute("r:id");
+  let target = "worksheets/sheet1.xml";
+  const relsTxt = await txt("xl/_rels/workbook.xml.rels");
+  if (relsTxt) {
+    for (const r of parseXml(relsTxt).getElementsByTagName("Relationship")) {
+      if (r.getAttribute("Id") === rid) { target = r.getAttribute("Target"); break; }
+    }
+  }
+  target = target.replace(/^\//, "");
+  const path = target.startsWith("xl/") ? target : "xl/" + target;
+
+  const ss = [];
+  const sstxt = await txt("xl/sharedStrings.xml");
+  if (sstxt) {
+    for (const si of parseXml(sstxt).getElementsByTagName("si")) {
+      ss.push([...si.getElementsByTagName("t")]
+        .filter(t => t.parentNode.nodeName !== "rPh").map(t => t.textContent).join(""));
+    }
+  }
+  const sheetTxt = await txt(path);
+  if (!sheetTxt) throw new Error("Sheet data not found");
+  const rows = [];
+  let auto = 0;
+  for (const row of parseXml(sheetTxt).getElementsByTagName("row")) {
+    auto++;
+    const rn = parseInt(row.getAttribute("r") || auto, 10) - 1;
+    const cells = [];
+    let next = 0;
+    for (const c of row.getElementsByTagName("c")) {
+      let ci = colIndex(c.getAttribute("r")); if (ci < 0) ci = next; next = ci + 1;
+      const t = c.getAttribute("t"); let val = "";
+      if (t === "inlineStr") {
+        val = [...c.getElementsByTagName("t")].map(x => x.textContent).join("");
+      } else {
+        const v = c.getElementsByTagName("v")[0];
+        if (v) { val = v.textContent; if (t === "s") val = ss[+val] != null ? ss[+val] : ""; }
+      }
+      cells[ci] = val;
+    }
+    rows[rn] = Array.from(cells, x => x == null ? "" : x);
+  }
+  return Array.from(rows, r => r || []);
+}
+
+function parseCsv(text) {
+  text = text.replace(/^\uFEFF/, "");
+  const first = text.split(/\r?\n/)[0] || "";
+  const n = ch => first.split(ch).length;
+  const d = n(";") > n(",") ? ";" : (n("\t") > n(",") ? "\t" : ",");
+  const rows = []; let row = [], cur = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+      else cur += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === d) { row.push(cur); cur = ""; }
+    else if (ch === "\n") { row.push(cur); rows.push(row); row = []; cur = ""; }
+    else if (ch !== "\r") cur += ch;
+  }
+  if (cur !== "" || row.length) { row.push(cur); rows.push(row); }
+  return rows;
+}
+
+function toTable(rows) {
+  rows = rows.filter(r => r && r.some(x => String(x).trim() !== ""));
+  if (!rows.length) throw new Error("The file is empty");
+  const headers = rows[0].map(h => String(h).trim());
+  return { headers, rows: rows.slice(1) };
+}
+
+/* ---------------- Excel writing ---------------- */
+function colName(i) {
+  let s = ""; i++;
+  while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); }
+  return s;
+}
+const esc = s => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "")
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function sheetXml(table) {
+  const ncol = Math.max(...table.map(r => r.length), 1);
+  const widths = [];
+  for (let c = 0; c < ncol; c++) {
+    let w = 8;
+    for (let r = 0; r < Math.min(table.length, 200); r++) w = Math.max(w, String(table[r][c] || "").length + 2);
+    widths.push(Math.min(w, 40));
+  }
+  let x = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>';
+  widths.forEach((w, i) => { x += '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + w + '" customWidth="1"/>'; });
+  x += "</cols><sheetData>";
+  table.forEach((row, r) => {
+    x += '<row r="' + (r + 1) + '">';
+    row.forEach((v, c) => {
+      if (v === "" || v == null) return;
+      x += '<c r="' + colName(c) + (r + 1) + '" t="inlineStr"' + (r === 0 ? ' s="1"' : "") +
+           '><is><t xml:space="preserve">' + esc(v) + "</t></is></c>";
+    });
+    x += "</row>";
+  });
+  return x + "</sheetData></worksheet>";
+}
+
+async function buildXlsx(sheets) {
+  const zip = new JSZip();
+  const NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  const H = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  zip.file("[Content_Types].xml", H +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+    sheets.map((_, i) => '<Override PartName="/xl/worksheets/sheet' + (i + 1) + '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>').join("") +
+    "</Types>");
+  zip.file("_rels/.rels", H +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+  zip.file("xl/workbook.xml", H + '<workbook xmlns="' + NS + '" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' +
+    sheets.map((s, i) => '<sheet name="' + esc(s.name) + '" sheetId="' + (i + 1) + '" r:id="rId' + (i + 1) + '"/>').join("") +
+    "</sheets></workbook>");
+  zip.file("xl/_rels/workbook.xml.rels", H +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    sheets.map((_, i) => '<Relationship Id="rId' + (i + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet' + (i + 1) + '.xml"/>').join("") +
+    '<Relationship Id="rId' + (sheets.length + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
+  zip.file("xl/styles.xml", H + '<styleSheet xmlns="' + NS + '"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>' +
+    '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+    '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+    '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>' +
+    '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>');
+  sheets.forEach((s, i) => zip.file("xl/worksheets/sheet" + (i + 1) + ".xml", sheetXml(s.table)));
+  return zip.generateAsync({ type: "blob", compression: "DEFLATE", mimeType: XLSX_MIME });
+}
+
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
+
+/* ---------------- state ---------------- */
+let S = null;                 // {name, headers, rows, vinCol}
+let index = new Map();        // VIN -> row number
+let counted = new Map();      // VIN -> time
+let unknown = new Map();      // VIN -> time
+const colors = { counted: "#4caf50", duplicate: "#ff9800", unknown: "#f44336", invalid: "#ffeb3b", ambiguous: "#64b5f6" };
+
+async function rebuild() {
+  index = new Map(); counted = new Map(); unknown = new Map();
+  S.rows.forEach((r, i) => { const v = clean(r[S.vinCol]); if (v && !index.has(v)) index.set(v, i); });
+  for (const sc of await DB.allScans()) {
+    if (sc.status === "counted" && index.has(sc.vin) && !counted.has(sc.vin)) counted.set(sc.vin, sc.time);
+    else if (sc.status === "unknown" && !unknown.has(sc.vin)) unknown.set(sc.vin, sc.time);
+  }
+}
+
+async function setList(name, table) {
+  const { headers, rows } = table;
+  const vinCol = headers.findIndex(h => VIN_HEADER.test(h));
+  if (vinCol < 0) { alert('No column named "VIN" found in the first row.'); return; }
+  const cC = headers.findIndex(h => /^counted$/i.test(h));
+  const cT = headers.findIndex(h => /^scanned at$/i.test(h));
+  const keep = headers.map((_, i) => i).filter(i => i !== cC && i !== cT);
+  const R = rows.map(r => keep.map(i => (r[i] == null ? "" : String(r[i]))));
+  const pre = [];
+  if (cC >= 0) rows.forEach(r => {
+    if (/^(yes|ja|1|true|x)$/i.test(String(r[cC] || "").trim()) && clean(r[vinCol]))
+      pre.push({ vin: clean(r[vinCol]), time: (cT >= 0 && r[cT]) ? String(r[cT]) : stamp(), status: "counted" });
+  });
+  await DB.clear();
+  await DB.set("list", { name, headers: keep.map(i => headers[i]), rows: R, vinCol: keep.indexOf(vinCol) });
+  if (pre.length) await DB.addScans(pre);
+  S = await DB.get("list");
+  await rebuild();
+  $("recent").innerHTML = "";
+  $("status").style.background = "#ddd"; $("status").textContent = "Ready to scan";
+  render();
+}
+
+function render() {
+  const has = !!S;
+  $("secSetup").hidden = has; $("secScan").hidden = !has; $("secTools").hidden = !has;
+  $("listInfo").textContent = has ? "List: " + S.name : "No list loaded";
+  if (has) {
+    const done = counted.size, total = index.size;
+    $("counts").textContent = "Counted: " + done + "   Remaining: " + (total - done) +
+      "   Total: " + total + "   Not on list: " + unknown.size;
+  }
+}
+
+/* ---------------- scanning ---------------- */
+function processScan(raw) {
+  let vin = clean(raw), status = null, msg = "";
+  const now = stamp();
+  if (vin.length >= 6 && vin.length < 17) {            // last digits of a VIN
+    const m = [...index.keys()].filter(v => v.endsWith(vin));
+    if (m.length === 1) vin = m[0];
+    else if (m.length > 1) { status = "ambiguous"; msg = "SEVERAL MATCHES - enter more digits:\n" + m.slice(0, 5).join("\n"); }
+    else { status = "unknown"; msg = "NOT ON LIST (last digits)"; }
+  }
+  if (status === null) {
+    if (index.has(vin)) {
+      if (counted.has(vin)) { status = "duplicate"; msg = "ALREADY COUNTED (" + counted.get(vin) + ")"; }
+      else { status = "counted"; msg = "COUNTED"; }
+    } else if (!validVin(vin)) { status = "invalid"; msg = "INVALID VIN (bad scan?)"; }
+    else { status = "unknown"; msg = "NOT ON LIST"; }
+  }
+  if (status === "counted") counted.set(vin, now);
+  if (status === "unknown" && !unknown.has(vin)) unknown.set(vin, now);
+  DB.addScans([{ vin, time: now, status }]).catch(() => {});
+  return { status, message: msg, vin, time: now.slice(11) };
+}
+
+function onScan(raw) {
+  if (!S || !clean(raw)) return;
+  const d = processScan(raw);
+  $("status").style.background = colors[d.status] || "#ddd";
+  $("status").textContent = d.message + "\n" + d.vin;
+  if (navigator.vibrate) navigator.vibrate(d.status === "counted" ? 80 : [150, 80, 150]);
+  const li = document.createElement("li");
+  li.textContent = d.time + "  " + d.vin + "  " + d.status;
+  $("recent").prepend(li);
+  while ($("recent").children.length > 30) $("recent").lastChild.remove();
+  render();
+}
+
+$("vin").addEventListener("keydown", e => {
+  if (e.key === "Enter") { const v = $("vin").value; $("vin").value = ""; onScan(v); }
+});
+
+/* ---------------- camera ---------------- */
+let stream, detector, running = false, last = { vin: "", t: 0 }, wake = null;
+
+function applySize() {
+  const w = $("vw").value, h = $("vh").value;
+  $("video").style.width = w + "%"; $("video").style.height = h + "px";
+  $("vwl").textContent = w + "%"; $("vhl").textContent = h + " px";
+  try { localStorage.setItem("viewsize", JSON.stringify({ w, h })); } catch (e) {}
+}
+try {
+  const sv = JSON.parse(localStorage.getItem("viewsize") || "null");
+  if (sv) { $("vw").value = sv.w; $("vh").value = sv.h; }
+} catch (e) {}
+$("vw").oninput = applySize; $("vh").oninput = applySize; applySize();
+
+async function setupTrack() {
+  const track = stream.getVideoTracks()[0];
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  const st = track.getSettings ? track.getSettings() : {};
+  const v = $("video");
+  let txt = "Camera: " + (v.videoWidth || st.width) + "x" + (v.videoHeight || st.height);
+  if (st.frameRate) txt += " @ " + Math.round(st.frameRate) + " fps";
+  if (caps.width && caps.height) txt += " (max " + caps.width.max + "x" + caps.height.max + ")";
+  $("res").textContent = txt;
+  try {
+    if (caps.focusMode && caps.focusMode.includes("continuous"))
+      await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+  } catch (e) {}
+  if (caps.zoom) {
+    const z = $("zoom");
+    z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1;
+    z.value = caps.zoom.min; z.style.display = "block";
+    z.oninput = () => track.applyConstraints({ advanced: [{ zoom: parseFloat(z.value) }] }).catch(() => {});
+  }
+  if (caps.torch) {
+    let on = false; const b = $("torchBtn"); b.style.display = "block";
+    b.onclick = () => { on = !on; track.applyConstraints({ advanced: [{ torch: on }] }).catch(() => {}); };
+  }
+}
+
+async function startCam() {
+  if (!("BarcodeDetector" in window)) {
+    alert("This browser has no barcode scanning. Use Chrome on Android, or a Bluetooth scanner.");
+    return;
+  }
+  let fmts = ["code_128", "code_39", "data_matrix", "qr_code"];
+  try {
+    const sup = await BarcodeDetector.getSupportedFormats();
+    const f = fmts.filter(x => sup.includes(x)); if (f.length) fmts = f;
+  } catch (e) {}
+  detector = new BarcodeDetector({ formats: fmts });
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: {
+      facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  } catch (e) { alert("Camera not allowed: " + e); return; }
+  $("video").srcObject = stream;
+  await $("video").play();
+  $("video").style.display = "block"; $("sizeBox").style.display = "block";
+  $("camBtn").textContent = "Stop camera";
+  await setupTrack();
+  try { if (navigator.wakeLock) wake = await navigator.wakeLock.request("screen"); } catch (e) {}
+  running = true; loop();
+}
+function stopCam() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (wake) { wake.release().catch(() => {}); wake = null; }
+  $("video").style.display = "none"; $("sizeBox").style.display = "none";
+  $("zoom").style.display = "none"; $("torchBtn").style.display = "none";
+  $("res").textContent = ""; $("camBtn").textContent = "Start camera";
+}
+async function loop() {
+  if (!running) return;
+  try {
+    for (const c of await detector.detect($("video"))) {
+      const vin = String(c.rawValue).trim().toUpperCase(), now = Date.now();
+      if (vin === last.vin && now - last.t < 3000) continue;
+      last = { vin, t: now };
+      onScan(vin);
+    }
+  } catch (e) {}
+  setTimeout(loop, 250);
+}
+$("camBtn").onclick = () => running ? stopCam() : startCam();
+
+/* ---------------- list, export, merge ---------------- */
+$("loadBtn").onclick = () => $("fileIn").click();
+$("fileIn").onchange = async () => {
+  const f = $("fileIn").files[0]; if (!f) return;
+  try {
+    const rows = /\.xlsx$/i.test(f.name) ? await readXlsx(await f.arrayBuffer()) : parseCsv(await f.text());
+    await setList(f.name, toTable(rows));
+  } catch (e) { alert("Could not read the file: " + e.message); }
+  $("fileIn").value = "";
+};
+$("newBtn").onclick = async () => {
+  if (!confirm("This clears the list and counts on this phone. Export your results first. Continue?")) return;
+  if (running) stopCam();
+  await DB.clear(); S = null; index = new Map(); counted = new Map(); unknown = new Map();
+  $("recent").innerHTML = ""; render();
+};
+
+function baseName() { return S.name.replace(/\.[^.]+$/, "").replace(/_counted$/i, ""); }
+async function makeResults() {
+  const head = [...S.headers, "Counted", "Scanned at"];
+  const body = S.rows.map(r => {
+    const v = clean(r[S.vinCol]);
+    return [...r, counted.has(v) ? "Yes" : "", counted.get(v) || ""];
+  });
+  const unk = [["VIN", "Scanned at"], ...[...unknown].map(([v, t]) => [v, t])];
+  return buildXlsx([{ name: "Inventory", table: [head, ...body] }, { name: "Not on list", table: unk }]);
+}
+$("exportBtn").onclick = async () => download(await makeResults(), baseName() + "_counted.xlsx");
+if (navigator.canShare) $("shareBtn").hidden = false;
+$("shareBtn").onclick = async () => {
+  const blob = await makeResults(), name = baseName() + "_counted.xlsx";
+  const f = new File([blob], name, { type: XLSX_MIME });
+  try {
+    if (navigator.canShare({ files: [f] })) await navigator.share({ files: [f], title: name });
+    else download(blob, name);
+  } catch (e) { /* cancelled */ }
+};
+
+$("mergeBtn").onclick = () => $("mergeIn").click();
+$("mergeIn").onchange = async () => {
+  const files = [...$("mergeIn").files]; $("mergeIn").value = "";
+  if (!files.length) return;
+  try {
+    const headers = [], cars = new Map(), unk = new Map();
+    for (const f of files) {
+      const t = toTable(await readXlsx(await f.arrayBuffer()));
+      const vc = t.headers.findIndex(h => VIN_HEADER.test(h));
+      if (vc < 0) throw new Error(f.name + ": no VIN column");
+      const cC = t.headers.findIndex(h => /^counted$/i.test(h));
+      const cT = t.headers.findIndex(h => /^scanned at$/i.test(h));
+      t.headers.forEach((h, i) => { if (i !== cC && i !== cT && !headers.includes(h)) headers.push(h); });
+      for (const r of t.rows) {
+        const vin = clean(r[vc]); if (!vin) continue;
+        let car = cars.get(vin);
+        if (!car) { car = { cells: {}, time: "" }; cars.set(vin, car); }
+        t.headers.forEach((h, i) => {
+          if (i !== cC && i !== cT && !car.cells[h] && r[i] != null && r[i] !== "") car.cells[h] = r[i];
+        });
+        if (cC >= 0 && /^(yes|ja|1|true|x)$/i.test(String(r[cC] || "").trim())) {
+          const tm = cT >= 0 && r[cT] ? String(r[cT]) : "yes";
+          if (!car.time || tm < car.time) car.time = tm;
+        }
+      }
+      const u = await readXlsx(await f.arrayBuffer(), "Not on list");
+      if (u) u.slice(1).forEach(r => { if (r[0] && !unk.has(clean(r[0]))) unk.set(clean(r[0]), r[1] || ""); });
+    }
+    const vinName = headers.find(h => VIN_HEADER.test(h));
+    const head = [...headers, "Counted", "Scanned at"];
+    const body = [...cars].map(([vin, c]) => [
+      ...headers.map(h => h === vinName ? (c.cells[h] || vin) : (c.cells[h] || "")),
+      c.time ? "Yes" : "", c.time && c.time !== "yes" ? c.time : ""]);
+    const unkRows = [["VIN", "Scanned at"], ...[...unk].filter(([v]) => !cars.has(v)).map(([v, t]) => [v, t])];
+    const blob = await buildXlsx([{ name: "Inventory", table: [head, ...body] }, { name: "Not on list", table: unkRows }]);
+    const nDone = [...cars.values()].filter(c => c.time).length;
+    $("mergeMsg").textContent = "Merged " + files.length + " files: " + cars.size + " cars, " + nDone + " counted.";
+    download(blob, "merged_counted.xlsx");
+  } catch (e) { $("mergeMsg").textContent = "Merge failed: " + e.message; }
+};
+
+/* ---------------- start ---------------- */
+(async function init() {
+  try { await DB.open(); } catch (e) { alert("This browser blocks storage, so counts can't be saved."); }
+  try { if (DB.db) { S = (await DB.get("list")) || null; if (S) await rebuild(); } } catch (e) {}
+  render();
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+})();
+if ("serviceWorker" in navigator)
+  addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+</script>
+</body>
+</html>
