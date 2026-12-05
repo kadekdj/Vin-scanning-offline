@@ -20,6 +20,9 @@
  button.sec{background:var(--sec);color:var(--ink)}
  #vin{width:100%;font-size:22px;padding:10px;text-align:center;border:2px solid var(--sec);border-radius:8px;background:var(--bg);color:var(--ink)}
  #status{margin:12px 0;padding:22px 8px;text-align:center;font-size:20px;font-weight:bold;background:#ddd;color:#111;border-radius:8px;min-height:64px;white-space:pre-line}
+ #info{margin:8px 0;padding:12px;border-radius:8px;background:var(--sec);font-size:20px;font-weight:bold;text-align:center;white-space:pre-line}
+ #info:empty{display:none}
+ #colBox{margin:6px 0 10px} #colBox label{display:block;margin:6px 0;font-size:15px}
  #counts{text-align:center;font-size:15px;margin-bottom:8px}
  video{width:100%;height:220px;object-fit:cover;border-radius:8px;display:none;background:#000;margin:auto}
  #sizeBox{display:none;font-size:14px;margin:6px 0}
@@ -43,6 +46,7 @@
  <section id="secScan" class="card" hidden>
   <input id="vin" placeholder="Scan VIN or type last 6 digits" autocomplete="off" autocapitalize="characters" spellcheck="false">
   <div id="status">Ready to scan</div>
+  <div id="info"></div>
   <div id="counts"></div>
   <button id="camBtn">Start camera</button>
   <video id="video" playsinline muted></video>
@@ -57,6 +61,7 @@
  </section>
 
  <section id="secTools" class="card" hidden>
+  <details id="colBox"><summary>Show after scan (e.g. where the car should be)</summary><div id="colList"></div></details>
   <button id="exportBtn">Export results (Excel)</button>
   <button id="shareBtn" class="sec" hidden>Share results</button>
   <button id="newBtn" class="sec">Load a different list</button>
@@ -284,6 +289,33 @@ function download(blob, name) {
 }
 
 /* ---------------- state ---------------- */
+let showCols = [];            // column names shown after a scan
+const LOC_HEADER = /(location|plassering|plass|sted|place|parking|pos|row|rad|felt|area|zone|lane|note|notat|merknad|kommentar|comment)/i;
+function defaultCols(headers, vinCol) {
+  const others = headers.map((h, i) => i).filter(i => i !== vinCol);
+  const m = others.filter(i => LOC_HEADER.test(headers[i]));
+  return (m.length ? m : others.slice(0, 3)).map(i => headers[i]);
+}
+function renderCols() {
+  const box = $("colList"); box.innerHTML = "";
+  if (!S) return;
+  S.headers.forEach((h, i) => {
+    if (i === S.vinCol || !h) return;
+    const l = document.createElement("label"), c = document.createElement("input");
+    c.type = "checkbox"; c.checked = showCols.includes(h); c.dataset.h = h;
+    c.onchange = async () => {
+      showCols = [...box.querySelectorAll("input")].filter(x => x.checked).map(x => x.dataset.h);
+      try { await DB.set("show", showCols); } catch (e) {}
+    };
+    l.append(c, " " + h); box.append(l);
+  });
+}
+function infoFor(vin) {
+  const r = S.rows[index.get(vin)]; if (!r) return "";
+  return S.headers.map((h, i) => [h, i])
+    .filter(([h, i]) => showCols.includes(h) && i !== S.vinCol && String(r[i]).trim() !== "")
+    .map(([h, i]) => h + ": " + String(r[i]).trim()).join("\n");
+}
 let S = null;                 // {name, headers, rows, vinCol}
 let index = new Map();        // VIN -> row number
 let counted = new Map();      // VIN -> time
@@ -316,6 +348,9 @@ async function setList(name, table) {
   await DB.set("list", { name, headers: keep.map(i => headers[i]), rows: R, vinCol: keep.indexOf(vinCol) });
   if (pre.length) await DB.addScans(pre);
   S = await DB.get("list");
+  showCols = defaultCols(S.headers, S.vinCol);
+  try { await DB.set("show", showCols); } catch (e) {}
+  renderCols(); $("info").textContent = "";
   await rebuild();
   $("recent").innerHTML = "";
   $("status").style.background = "#ddd"; $("status").textContent = "Ready to scan";
@@ -361,6 +396,7 @@ function onScan(raw) {
   const d = processScan(raw);
   $("status").style.background = colors[d.status] || "#ddd";
   $("status").textContent = d.message + "\n" + d.vin;
+  $("info").textContent = (d.status === "counted" || d.status === "duplicate") ? infoFor(d.vin) : "";
   if (navigator.vibrate) navigator.vibrate(d.status === "counted" ? 80 : [150, 80, 150]);
   const li = document.createElement("li");
   li.textContent = d.time + "  " + d.vin + "  " + d.status;
@@ -471,6 +507,7 @@ $("fileIn").onchange = async () => {
 $("newBtn").onclick = async () => {
   if (!confirm("This clears the list and counts on this phone. Export your results first. Continue?")) return;
   if (running) stopCam();
+  showCols = []; $("info").textContent = ""; $("colList").innerHTML = "";
   await DB.clear(); S = null; index = new Map(); counted = new Map(); unknown = new Map();
   $("recent").innerHTML = ""; render();
 };
@@ -540,7 +577,7 @@ $("mergeIn").onchange = async () => {
 /* ---------------- start ---------------- */
 (async function init() {
   try { await DB.open(); } catch (e) { alert("This browser blocks storage, so counts can't be saved."); }
-  try { if (DB.db) { S = (await DB.get("list")) || null; if (S) await rebuild(); } } catch (e) {}
+  try { if (DB.db) { S = (await DB.get("list")) || null; if (S) { await rebuild(); showCols = (await DB.get("show")) || defaultCols(S.headers, S.vinCol); renderCols(); } } } catch (e) {}
   render();
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 })();
