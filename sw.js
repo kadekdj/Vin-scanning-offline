@@ -1,5 +1,5 @@
 // Offline cache. When you change any file, change the version number below.
-const CACHE = "vincount-v2";
+const CACHE = "vincount-v5";
 const FILES = ["./", "index.html", "jszip.min.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", e => {
